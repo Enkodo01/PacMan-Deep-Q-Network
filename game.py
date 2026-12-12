@@ -135,6 +135,10 @@ DEFAULT_MAZE = np.array([
 ], dtype=np.int8)
 
 
+UNREACHABLE = 10_000
+_DISTANCE_CACHE = {}  # maze layout bytes -> (cell index grid, distance matrix)
+
+
 def _as_cell(position) -> tuple[int, int]:
     return int(position[0]), int(position[1])
 
@@ -212,6 +216,33 @@ class GameState:
             frontier = nxt
 
         self._scatter_corners = ((-2, w - 1), (-2, 0), (h + 1, w - 1), (h + 1, 0))
+
+        key = self.maze_layout.tobytes()
+        if key not in _DISTANCE_CACHE:
+            _DISTANCE_CACHE[key] = self._all_distances()
+        self._cell_index, self._distances = _DISTANCE_CACHE[key]
+
+    def _all_distances(self):
+        """Maze distances for Pac-Man between every pair of open cells (breadth-first)."""
+        cells = sorted(self._open)
+        index = np.full((self.height, self.width), -1, dtype=np.int32)
+        for i, cell in enumerate(cells):
+            index[cell] = i
+        dist = np.full((len(cells), len(cells)), UNREACHABLE, dtype=np.int16)
+        for i, start in enumerate(cells):
+            dist[i, i] = 0
+            frontier, d = [start], 0
+            while frontier:
+                d += 1
+                nxt = []
+                for cell in frontier:
+                    for direction in Direction:
+                        n = self._next[cell, direction]
+                        if n in self._open and dist[i, index[n]] == UNREACHABLE:
+                            dist[i, index[n]] = d
+                            nxt.append(n)
+                frontier = nxt
+        return index, dist
 
     # ------------------------------------------------------------------
     # Reset
@@ -320,6 +351,13 @@ class GameState:
 
     def is_open(self, cell) -> bool:
         return cell in self._open
+
+    def nearest_food_distance(self) -> int:
+        """Maze distance from Pac-Man to the closest dot or power pellet (0 if none is left)."""
+        food = self._cell_index[(self.maze == DOT) | (self.maze == POWER_PELLET)]
+        if food.size == 0:
+            return 0
+        return int(self._distances[self._cell_index[self._pac], food].min())
 
     # ------------------------------------------------------------------
     # One step

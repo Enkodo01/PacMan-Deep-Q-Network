@@ -10,15 +10,18 @@ games and a run can be repeated exactly.
 import argparse
 import contextlib
 import io
+import os
 import random
 
 import numpy as np
 
 from ai_agent import QLearningAgent, RuleBasedAgent
+from dqn import DQNAgent
 from game import GameState
 from planner import PlannerAgent
 
 AGENTS = {
+    "DQN": (DQNAgent, "models/dqn.pt"),
     "Planner (reference, radius 2)": (PlannerAgent, None),
     "Rule-based": (RuleBasedAgent, None),
     "Tabular Q-learning": (QLearningAgent, "models/qlearning_agent_final.pkl"),
@@ -62,6 +65,10 @@ def main() -> None:
     print("| Agent | Levels cleared | Mean score | Dots eaten | Mean steps |")
     print("|---|---:|---:|---:|---:|")
     for name in AGENTS:
+        path = AGENTS[name][1]
+        if path and not os.path.exists(path):
+            print(f"| {name} | (no model at {path}) | | | |")
+            continue
         agent = load(name)
         games = [play(agent, seed, args.max_steps) for seed in range(args.games)]
         wins = sum(g["win"] for g in games)
