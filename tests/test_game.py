@@ -374,3 +374,25 @@ def test_draw_on_a_surface():
     surface = pygame.Surface(G.screen_size(g))
     G.draw(surface, g, frame=3)
     assert surface.get_at((0, 0))[:3] == G.WALL_BLUE
+
+
+def test_generated_mazes_are_valid_symmetric_and_without_dead_ends():
+    from map import dead_ends, generate_maze, validate_map
+    mazes = [generate_maze(seed) for seed in range(30)]
+    for maze in mazes:
+        validate_map(maze, verbose=False)
+        assert (maze == maze[:, ::-1]).all()
+        assert dead_ends(maze) == []
+        assert (maze == 3).sum() == 4
+    assert len({m.tobytes() for m in mazes}) == 30
+    assert (generate_maze(7) == generate_maze(7)).all()
+
+
+def test_planner_clears_a_generated_maze():
+    from map import generate_maze
+    from planner import PlannerAgent
+    planner = PlannerAgent()
+    g = GameState(maze=generate_maze(3), seed=0)
+    while not g.game_over and g.steps < 3000:
+        g.update(planner.get_action(None, g))
+    assert g.win
