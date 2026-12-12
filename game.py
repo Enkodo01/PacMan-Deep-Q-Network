@@ -1,8 +1,34 @@
-import numpy as np
-import pygame
+"""Pac-Man simulation and its pygame front-end.
+
+One call to `GameState.update(action)` is one move of Pac-Man, by one cell. The ghosts
+use the level 1 arcade speeds relative to Pac-Man (80 % of full speed): each ghost adds
+its relative speed to an accumulator at every step and moves one cell each time the
+accumulator reaches 1. Durations given in seconds by the arcade are converted to steps
+with Pac-Man's speed, about 7.6 cells per second.
+
+Arcade rules that are kept, with their level 1 values:
+
+- scatter and chase alternate (7 s / 20 s, 7 / 20, 5 / 20, 5, then chase for good),
+  and the ghosts reverse when the mode changes and when they become frightened;
+- each ghost has its own chase target (Blinky, Pinky, Inky, Clyde) and its own
+  scatter corner;
+- ghosts leave the house one by one, on dot counters (Pinky at once, Inky after 30
+  dots, Clyde after 60; 7, 17 and 32 on a shared counter after a death), or when
+  Pac-Man has not eaten for 4 s;
+- frightened ghosts last 6 s, pick a random direction at each cell, and are worth
+  200, 400, 800 then 1600 points;
+- an eaten ghost becomes a pair of eyes that goes back to the house and comes out again;
+- the house door is a wall for Pac-Man.
+
+Simplifications: Pac-Man always moves at the same speed (the arcade slows him down while
+he eats and speeds him up while the ghosts are frightened), Blinky does not speed up near
+the end of the level ("Cruise Elroy"), and the eyes take a shortest path to the house.
+"""
+
 import random
-import time
 from enum import Enum
+
+import numpy as np
 
 
 class Direction(Enum):
@@ -18,20 +44,69 @@ DOT = 1
 EMPTY = 2
 POWER_PELLET = 3
 
-_DELTAS = {
-    Direction.UP: np.array([-1, 0]),
-    Direction.RIGHT: np.array([0, 1]),
-    Direction.DOWN: np.array([1, 0]),
-    Direction.LEFT: np.array([0, -1]),
+DELTAS = {
+    Direction.UP: (-1, 0),
+    Direction.RIGHT: (0, 1),
+    Direction.DOWN: (1, 0),
+    Direction.LEFT: (0, -1),
 }
-_OPPOSITES = {
+OPPOSITE = {
     Direction.UP: Direction.DOWN,
     Direction.DOWN: Direction.UP,
     Direction.LEFT: Direction.RIGHT,
     Direction.RIGHT: Direction.LEFT,
 }
-# Classic Pac-Man tie-break order when several moves are equally good.
-_DIRECTION_PRIORITY = [Direction.UP, Direction.LEFT, Direction.DOWN, Direction.RIGHT]
+# Arcade tie-break order when several moves are equally good.
+PRIORITY = (Direction.UP, Direction.LEFT, Direction.DOWN, Direction.RIGHT)
+
+# --- Timing ------------------------------------------------------------------
+# Full arcade speed is 75.76 pixels per second on 8-pixel tiles; Pac-Man runs at 80 %.
+PACMAN_CELLS_PER_SECOND = 75.75757 * 0.80 / 8
+
+
+def seconds_to_steps(seconds: float) -> int:
+    return round(seconds * PACMAN_CELLS_PER_SECOND)
+
+
+GHOST_SPEED = 0.75 / 0.80
+FRIGHTENED_SPEED = 0.50 / 0.80
+TUNNEL_SPEED = 0.40 / 0.80
+EYES_SPEED = 2.0
+
+SCATTER, CHASE = "scatter", "chase"
+# (mode, duration in steps); the last chase never ends.
+MODE_SCHEDULE = (
+    (SCATTER, seconds_to_steps(7)), (CHASE, seconds_to_steps(20)),
+    (SCATTER, seconds_to_steps(7)), (CHASE, seconds_to_steps(20)),
+    (SCATTER, seconds_to_steps(5)), (CHASE, seconds_to_steps(20)),
+    (SCATTER, seconds_to_steps(5)), (CHASE, None),
+)
+FRIGHTENED_STEPS = seconds_to_steps(6)
+RELEASE_TIMEOUT_STEPS = seconds_to_steps(4)
+
+# House release counters, indexed like the ghosts (Blinky starts outside).
+PERSONAL_DOT_LIMITS = (0, 0, 30, 60)
+SHARED_DOT_LIMITS = (0, 7, 17, 32)
+
+DOT_POINTS = 10
+PELLET_POINTS = 50
+GHOST_POINTS = (200, 400, 800, 1600)
+START_LIVES = 3
+
+# --- Ghost states ------------------------------------------------------------
+IN_HOUSE = "house"      # waiting inside the house
+LEAVING = "leaving"     # walking out through the door
+ACTIVE = "active"       # in the maze: scatter, chase or frightened
+EYES = "eyes"           # eaten, going back to the house
+
+GHOST_NAMES = ("Blinky", "Pinky", "Inky", "Clyde")
+
+# --- Layout ------------------------------------------------------------------
+PACMAN_START = (16, 9)
+GHOST_DOOR = (9, 9)
+HOUSE_CENTER = (10, 9)
+HOUSE_EXIT = (8, 9)  # the corridor cell just above the door
+GHOST_STARTS = (HOUSE_EXIT, HOUSE_CENTER, (10, 8), (10, 10))
 
 
 DEFAULT_MAZE = np.array([
@@ -57,524 +132,611 @@ DEFAULT_MAZE = np.array([
     [0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0],
     [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0],
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-])
+], dtype=np.int8)
 
-# Inside cells of the central ghost house; ghosts in here head for the door first.
-_HOUSE_CELLS = {(10, 8), (10, 9), (10, 10)}
-_HOUSE_DOOR = (9, 9)
-# Clyde's scatter corner (bottom-left of the playable area).
-_CLYDE_CORNER = np.array([20, 1])
+
+def _as_cell(position) -> tuple[int, int]:
+    return int(position[0]), int(position[1])
+
+
+def _as_direction(action) -> Direction | None:
+    if action is None or isinstance(action, Direction):
+        return action
+    try:
+        return Direction(int(action))
+    except ValueError:
+        return None
 
 
 class GameState:
-    """Headless Pac-Man simulation. Used both for the playable game and for RL training."""
+    """Headless Pac-Man game, used for play, evaluation and training.
 
-    NUM_CHANNELS = 6  # walls, dots, power pellets, pac-man, frightened ghosts, normal ghosts
+    `maze` holds the cells as Pac-Man sees them: eaten dots become EMPTY and the house
+    door is a WALL. Positions are (row, column); the public `*_pos` attributes are numpy
+    arrays, the underscored ones are tuples used internally.
+    """
 
-    def __init__(self, maze=None, level=1, training_mode=False):
-        self.training_mode = training_mode
-        self.maze_layout = (maze if maze is not None else DEFAULT_MAZE).copy()
-        self.maze = self.maze_layout.copy()
-
-        # Pac-Man starts just below the ghost house, on a corridor row.
-        self.pacman_start_pos = np.array([16, 9])
-        # Blinky stands at the door; the others wait inside the house.
-        self.ghost_start_pos = [
-            np.array([9, 9]),     # Blinky  (red)
-            np.array([10, 9]),    # Pinky   (pink)
-            np.array([10, 8]),    # Inky    (cyan)
-            np.array([10, 10]),   # Clyde   (orange)
-        ]
-        self.ghost_start_directions = [Direction.LEFT] + [Direction.UP] * 3
-
-        self.pacman_pos = self.pacman_start_pos.copy()
-        self.pacman_direction = Direction.LEFT
-        self.ghosts_pos = [pos.copy() for pos in self.ghost_start_pos]
-        self.ghosts_directions = list(self.ghost_start_directions)
-        self.ghosts_frightened = [False] * 4
-        self.frightened_timer = 0.0
-        self.frightened_steps_remaining = 0
-
-        self.score = 0
-        self.lives = 3
-        self.level = level
-        self.total_dots = int(np.sum((self.maze == DOT) | (self.maze == POWER_PELLET)))
-        self.remaining_dots = self.total_dots
-        self.game_over = False
-        self.win = False
-
-        # Timers for the real-time loop. In training_mode everything ticks once per step.
-        self.ghost_move_timer = 0.0
-        self.pacman_move_timer = 0.0
-        self.last_update_time = time.time()
-
-        base_pacman_speed = 0.10
-        base_ghost_speed = 0.12
-        base_frightened_speed = 0.18
-        level_decrease = 0.005
-        self.pacman_speed_interval = max(0.03, base_pacman_speed - level * level_decrease)
-        self.ghost_speed_interval = max(0.04, base_ghost_speed - level * level_decrease)
-        self.frightened_ghost_speed_interval = max(0.06, base_frightened_speed - level * level_decrease)
-        self.frightened_duration_sec = max(1.0, 8.0 - max(0, level * 0.5))
-        self.frightened_duration_steps = int(self.frightened_duration_sec / base_pacman_speed)
-
-        # Reward shaping for the RL agents.
-        self.step_penalty = -0.05
-        self.death_penalty = -1000
-        self.win_reward = 1000
-        self.eat_ghost_reward = 200
-        self.eat_dot_reward = 10
-        self.eat_power_pellet_reward = 50
+    def __init__(self, maze=None, seed=None):
+        layout = np.array(DEFAULT_MAZE if maze is None else maze, dtype=np.int8)
+        if layout.shape != DEFAULT_MAZE.shape:
+            raise ValueError(f"maze must have shape {DEFAULT_MAZE.shape}, got {layout.shape}")
+        layout[GHOST_DOOR] = WALL
+        self.maze_layout = layout
+        self.height, self.width = layout.shape
+        self.total_dots = int(np.sum((layout == DOT) | (layout == POWER_PELLET)))
+        self._build_tables()
+        self.rng = random.Random(seed)
+        self.reset()
 
     # ------------------------------------------------------------------
-    # Movement helpers
+    # Precomputed tables
     # ------------------------------------------------------------------
-    def get_new_position(self, position, direction):
-        """One step in `direction`, with horizontal wrap-around for the tunnel."""
-        new_pos = position + _DELTAS[direction]
-        # On non-tunnel rows the wrapped column is a wall, so is_valid_position
-        # will reject the move and we get tunnel behaviour for free on row 10.
-        new_pos[1] %= self.maze.shape[1]
-        return new_pos
+    def _build_tables(self):
+        h, w = self.height, self.width
+        open_cells = {(r, c) for r in range(h) for c in range(w) if self.maze_layout[r, c] != WALL}
+        self._open = open_cells
 
-    def is_valid_position(self, position):
-        r, c = int(position[0]), int(position[1])
-        if not (0 <= r < self.maze.shape[0] and 0 <= c < self.maze.shape[1]):
-            return False
-        return self.maze[r, c] != WALL
-
-    def get_valid_directions(self, position):
-        return [d for d in Direction if self.is_valid_position(self.get_new_position(position, d))]
-
-    # ------------------------------------------------------------------
-    # Ghost behaviour (classic Pac-Man personalities)
-    # ------------------------------------------------------------------
-    def _ghost_target(self, ghost_idx):
-        ghost_pos = self.ghosts_pos[ghost_idx]
-        # While stuck in the house, head for the door.
-        if (int(ghost_pos[0]), int(ghost_pos[1])) in _HOUSE_CELLS:
-            return np.array(_HOUSE_DOOR)
-
-        pac = self.pacman_pos
-        pac_dir = self.pacman_direction
-
-        if ghost_idx == 0:  # Blinky chases Pac-Man directly.
-            return pac.copy()
-        if ghost_idx == 1:  # Pinky aims four tiles ahead of Pac-Man.
-            return pac + 4 * _DELTAS[pac_dir]
-        if ghost_idx == 2:  # Inky targets the point reflected through Blinky.
-            pivot = pac + 2 * _DELTAS[pac_dir]
-            return pivot + (pivot - self.ghosts_pos[0])
-        # Clyde chases when far, runs to his corner when close.
-        if np.sum(np.abs(pac - ghost_pos)) > 8:
-            return pac.copy()
-        return _CLYDE_CORNER.copy()
-
-    def _choose_ghost_direction(self, idx):
-        pos = self.ghosts_pos[idx]
-        current = self.ghosts_directions[idx]
-        valid = self.get_valid_directions(pos)
-        if not valid:
-            return current
-
-        # Ghosts cannot reverse unless they have no other choice.
-        non_reverse = [d for d in valid if d != _OPPOSITES[current]]
-        choices = non_reverse or valid
-
-        if self.ghosts_frightened[idx]:
-            return random.choice(choices)
-
-        target = self._ghost_target(idx)
-
-        def score(d):
-            next_pos = self.get_new_position(pos, d)
-            # Straight-line distance to the target, walls ignored.
-            sq = float((next_pos[0] - target[0]) ** 2 + (next_pos[1] - target[1]) ** 2)
-            return (sq, _DIRECTION_PRIORITY.index(d))
-
-        return min(choices, key=score)
-
-    # ------------------------------------------------------------------
-    # Main step
-    # ------------------------------------------------------------------
-    def update(self, action=None):
-        if self.game_over:
-            return self.get_state_for_ai(), 0, True, self._get_info()
-
-        dt = 0.0
-        if not self.training_mode:
-            now = time.time()
-            dt = now - self.last_update_time
-            self.last_update_time = now
-
-        reward = self.step_penalty
-        old_pacman_pos = self.pacman_pos.copy()
-
-        # Tick the frightened timer.
-        if any(self.ghosts_frightened):
-            if self.training_mode:
-                self.frightened_steps_remaining -= 1
-                if self.frightened_steps_remaining <= 0:
-                    self.ghosts_frightened = [False] * 4
-            else:
-                self.frightened_timer -= dt
-                if self.frightened_timer <= 0:
-                    self.ghosts_frightened = [False] * 4
-
-        # --- Pac-Man movement ---
-        pacman_should_move = self.training_mode
-        if not self.training_mode:
-            self.pacman_move_timer += dt
-            if self.pacman_move_timer >= self.pacman_speed_interval:
-                self.pacman_move_timer %= self.pacman_speed_interval
-                pacman_should_move = True
-
-        collided_lethally = False
-
-        if pacman_should_move:
-            if action is not None:
-                try:
-                    new_direction = Direction(action)
-                    if self.is_valid_position(self.get_new_position(self.pacman_pos, new_direction)):
-                        self.pacman_direction = new_direction
-                except ValueError:
-                    pass
-
-            next_pos = self.get_new_position(self.pacman_pos, self.pacman_direction)
-            if self.is_valid_position(next_pos):
-                self.pacman_pos = next_pos
-                reward += self._consume_cell()
-
-            # Pac-Man may have stepped onto a ghost. Without this check the two
-            # entities can pass through each other on a frame where only Pac-Man
-            # moves (their speed timers are independent in real-time mode).
-            for i in range(len(self.ghosts_pos)):
-                if np.array_equal(self.pacman_pos, self.ghosts_pos[i]):
-                    dr, lethal = self._resolve_contact(i)
-                    reward += dr
-                    if lethal:
-                        collided_lethally = True
-                        break
-
-        # --- Ghosts movement ---
-        ghost_should_move = self.training_mode
-        if not self.training_mode:
-            interval = (self.frightened_ghost_speed_interval if any(self.ghosts_frightened)
-                        else self.ghost_speed_interval)
-            self.ghost_move_timer += dt
-            if self.ghost_move_timer >= interval:
-                self.ghost_move_timer %= interval
-                ghost_should_move = True
-
-        if ghost_should_move and not collided_lethally:
-            for i in range(len(self.ghosts_pos)):
-                old_ghost_pos = self.ghosts_pos[i].copy()
-                chosen = self._choose_ghost_direction(i)
-                self.ghosts_directions[i] = chosen
-                self.ghosts_pos[i] = self.get_new_position(old_ghost_pos, chosen)
-
-                # Collision check: same cell, or Pac-Man and ghost swapped cells.
-                same_cell = np.array_equal(self.ghosts_pos[i], self.pacman_pos)
-                swapped = (np.array_equal(self.pacman_pos, old_ghost_pos)
-                           and np.array_equal(self.ghosts_pos[i], old_pacman_pos))
-                if same_cell or swapped:
-                    dr, lethal = self._resolve_contact(i)
-                    reward += dr
-                    if lethal:
-                        collided_lethally = True
-                        break
-
-        if collided_lethally:
-            if self.lives <= 0:
-                self.game_over = True
-            else:
-                self._respawn()
-
-        if self.remaining_dots <= 0:
-            if not self.win:
-                self.score += self.win_reward
-                reward += self.win_reward
-            self.win = True
-            self.game_over = True
-
-        return self.get_state_for_ai(), reward, self.game_over, self._get_info()
-
-    def _consume_cell(self):
-        r, c = int(self.pacman_pos[0]), int(self.pacman_pos[1])
-        cell = self.maze[r, c]
-        if cell == DOT:
-            self.maze[r, c] = EMPTY
-            self.score += self.eat_dot_reward
-            self.remaining_dots -= 1
-            # Boost the reward for the last few dots so the agent doesn't
-            # leave stragglers behind once the maze is almost cleared.
-            if self.remaining_dots <= 5:
-                return 250.0
-            if self.remaining_dots <= 10:
-                return 75.0
-            if self.remaining_dots <= 25:
-                return 30.0
-            return float(self.eat_dot_reward)
-        if cell == POWER_PELLET:
-            self.maze[r, c] = EMPTY
-            self.score += self.eat_power_pellet_reward
-            self.remaining_dots -= 1
-            self._enter_frightened_mode()
-            return float(self.eat_power_pellet_reward)
-        return 0.0
-
-    def _resolve_contact(self, ghost_idx):
-        """Apply the score/state effects of Pac-Man touching a ghost. Returns (reward, lethal)."""
-        if self.ghosts_frightened[ghost_idx]:
-            self.score += self.eat_ghost_reward
-            self.ghosts_pos[ghost_idx] = self.ghost_start_pos[ghost_idx].copy()
-            self.ghosts_directions[ghost_idx] = self.ghost_start_directions[ghost_idx]
-            self.ghosts_frightened[ghost_idx] = False
-            return self.eat_ghost_reward, False
-        self.lives -= 1
-        return self.death_penalty, True
-
-    def _enter_frightened_mode(self):
-        # Classic Pac-Man rule: every ghost reverses direction when frightened starts.
-        for i in range(len(self.ghosts_directions)):
-            self.ghosts_directions[i] = _OPPOSITES[self.ghosts_directions[i]]
-        self.ghosts_frightened = [True] * 4
-        self.frightened_timer = self.frightened_duration_sec
-        self.frightened_steps_remaining = self.frightened_duration_steps
-
-    def _respawn(self):
-        self.pacman_pos = self.pacman_start_pos.copy()
-        self.pacman_direction = Direction.LEFT
-        self.ghosts_pos = [pos.copy() for pos in self.ghost_start_pos]
-        self.ghosts_directions = list(self.ghost_start_directions)
-        self.ghosts_frightened = [False] * 4
-        self.frightened_timer = 0.0
-        self.frightened_steps_remaining = 0
-
-    def _get_info(self):
-        return {
-            "score": self.score,
-            "win": self.win,
-            "lives": self.lives,
-            "remaining_dots": self.remaining_dots,
-        }
-
-    # ------------------------------------------------------------------
-    # State for the AI agents
-    # ------------------------------------------------------------------
-    def get_state_for_ai(self):
-        """Return the maze state as a (channels, H, W) tensor for the CNN."""
-        h, w = self.maze.shape
-        state = np.zeros((self.NUM_CHANNELS, h, w), dtype=np.float32)
-        state[0] = (self.maze == WALL).astype(np.float32)
-        state[1] = (self.maze == DOT).astype(np.float32)
-        state[2] = (self.maze == POWER_PELLET).astype(np.float32)
-        pr, pc = int(self.pacman_pos[0]), int(self.pacman_pos[1])
-        if 0 <= pr < h and 0 <= pc < w:
-            state[3, pr, pc] = 1.0
-        for i, gp in enumerate(self.ghosts_pos):
-            gr, gc = int(gp[0]), int(gp[1])
-            if 0 <= gr < h and 0 <= gc < w:
-                channel = 4 if self.ghosts_frightened[i] else 5
-                state[channel, gr, gc] = 1.0
-        return state
-
-    def reset(self):
-        self.maze = self.maze_layout.copy()
-        self._respawn()
-        self.score = 0
-        self.lives = 3
-        self.total_dots = int(np.sum((self.maze == DOT) | (self.maze == POWER_PELLET)))
-        self.remaining_dots = self.total_dots
-        self.game_over = False
-        self.win = False
-        self.ghost_move_timer = 0.0
-        self.pacman_move_timer = 0.0
-        return self.get_state_for_ai()
-
-    # ------------------------------------------------------------------
-    # Rendering
-    # ------------------------------------------------------------------
-    def render(self, screen=None):
-        if screen is None or self.training_mode:
-            return
-
-        BLACK = (0, 0, 0)
-        BLUE_WALL = (20, 20, 150)
-        WHITE = (255, 255, 255)
-        YELLOW = (255, 255, 0)
-        RED = (255, 0, 0)
-        BLUE_FRIGHT = (100, 100, 255)
-        WHITE_TEXT = (230, 230, 230)
-        ghost_palette = [(255, 0, 0), (255, 182, 193), (0, 255, 255), (255, 165, 0)]
-
-        cell = 20
-        dot_r = 3
-        power_r = 6
-        entity_r = cell // 2 - 2
-        screen.fill(BLACK)
-        h, w = self.maze.shape
-
+        # Next cell for every (cell, direction), with the horizontal tunnel wrap.
+        self._next = {}
         for r in range(h):
             for c in range(w):
-                x, y = c * cell, r * cell
-                v = self.maze[r, c]
-                if v == WALL:
-                    pygame.draw.rect(screen, BLUE_WALL, (x, y, cell, cell))
-                elif v == DOT:
-                    pygame.draw.circle(screen, WHITE, (x + cell // 2, y + cell // 2), dot_r)
-                elif v == POWER_PELLET:
-                    pulse = abs(int(time.time() * 4) % (power_r - 2) - (power_r // 2 - 1))
-                    pygame.draw.circle(screen, WHITE, (x + cell // 2, y + cell // 2), power_r - pulse)
+                for d, (dr, dc) in DELTAS.items():
+                    self._next[(r, c), d] = (r + dr, (c + dc) % w)
 
-        pcx = int(self.pacman_pos[1]) * cell + cell // 2
-        pcy = int(self.pacman_pos[0]) * cell + cell // 2
-        pygame.draw.circle(screen, YELLOW, (pcx, pcy), entity_r)
-        for i, gp in enumerate(self.ghosts_pos):
-            gcx = int(gp[1]) * cell + cell // 2
-            gcy = int(gp[0]) * cell + cell // 2
-            color = BLUE_FRIGHT if self.ghosts_frightened[i] else ghost_palette[i]
-            pygame.draw.circle(screen, color, (gcx, gcy), entity_r)
+        # Tunnel: on a row that wraps, the cells from each edge up to the first cell
+        # with an open neighbour above or below.
+        self._tunnel = set()
+        for r in range(h):
+            if (r, 0) not in open_cells or (r, w - 1) not in open_cells:
+                continue
+            for cols in (range(w), range(w - 1, -1, -1)):
+                for c in cols:
+                    if (r, c) not in open_cells:
+                        break
+                    if (r - 1, c) in open_cells or (r + 1, c) in open_cells:
+                        break
+                    self._tunnel.add((r, c))
 
-        try:
-            font = pygame.font.SysFont("Consolas", 20, bold=True)
-        except Exception:
-            font = pygame.font.SysFont(None, 24)
-        info_y = h * cell + 8
-        labels = [
-            f"Score: {self.score}",
-            f"Lives: {self.lives}",
-            f"Dots: {self.remaining_dots}",
-            f"Lvl: {self.level}",
-        ]
-        for i, text in enumerate(labels):
-            screen.blit(font.render(text, True, WHITE_TEXT), (10 + i * 120, info_y))
+        # Shortest distances to the house centre for the eyes (the door is open to them).
+        eyes_cells = open_cells | {GHOST_DOOR}
+        self._eyes_dist = {HOUSE_CENTER: 0}
+        frontier = [HOUSE_CENTER]
+        while frontier:
+            nxt = []
+            for cell in frontier:
+                for d in Direction:
+                    n = self._next[cell, d]
+                    if n in eyes_cells and n not in self._eyes_dist:
+                        self._eyes_dist[n] = self._eyes_dist[cell] + 1
+                        nxt.append(n)
+            frontier = nxt
 
+        self._scatter_corners = ((-2, w - 1), (-2, 0), (h + 1, w - 1), (h + 1, 0))
+
+    # ------------------------------------------------------------------
+    # Reset
+    # ------------------------------------------------------------------
+    def reset(self, seed=None):
+        if seed is not None:
+            self.rng.seed(seed)
+        self.maze = self.maze_layout.copy()
+        self.remaining_dots = self.total_dots
+        self.score = 0
+        self.lives = START_LIVES
+        self.game_over = False
+        self.win = False
+        self.steps = 0
+        self.steps_since_food = 0
+        self._dot_counters = [0, 0, 0, 0]
+        self._shared_counter_active = False
+        self._place_actors()
+
+    def _place_actors(self):
+        """Start of a game or of a new life: everything back to its spawn."""
+        self._pac = PACMAN_START
+        self._pac_prev = PACMAN_START
+        self.pacman_direction = Direction.LEFT
+        self._ghost_pos = list(GHOST_STARTS)
+        self._ghost_prev = list(GHOST_STARTS)
+        self.ghosts_directions = [Direction.LEFT, Direction.UP, Direction.UP, Direction.UP]
+        self.ghost_states = [ACTIVE, IN_HOUSE, IN_HOUSE, IN_HOUSE]
+        self._frightened = [False] * 4
+        self._reverse_pending = [False] * 4
+        self._speed_acc = [0.0] * 4
+        self.frightened_steps_remaining = 0
+        self._ghosts_eaten_in_chain = 0
+        self._mode_index = 0
+        self._mode_timer = 0
+        self._release_timer = 0
+        self._shared_counter = 0
+
+    # ------------------------------------------------------------------
+    # Public view of the state
+    # ------------------------------------------------------------------
+    @property
+    def pacman_pos(self):
+        return np.array(self._pac)
+
+    @property
+    def pacman_prev_pos(self):
+        return np.array(self._pac_prev)
+
+    @property
+    def ghosts_pos(self):
+        return [np.array(p) for p in self._ghost_pos]
+
+    @property
+    def ghosts_prev_pos(self):
+        return [np.array(p) for p in self._ghost_prev]
+
+    @property
+    def ghosts_frightened(self):
+        return [f and s != EYES for f, s in zip(self._frightened, self.ghost_states)]
+
+    @property
+    def ghosts_eyes(self):
+        return [s == EYES for s in self.ghost_states]
+
+    def ghost_is_dangerous(self, i: int) -> bool:
+        """True for a ghost that kills Pac-Man on contact (not frightened, not eyes)."""
+        return self.ghost_states[i] != EYES and not self._frightened[i]
+
+    @property
+    def mode(self) -> str:
+        return MODE_SCHEDULE[self._mode_index][0]
+
+    @property
+    def scatter(self) -> bool:
+        return self.mode == SCATTER
+
+    # ------------------------------------------------------------------
+    # Movement helpers (Pac-Man's view: walls and the door block)
+    # ------------------------------------------------------------------
+    def get_new_position(self, position, direction):
+        """One cell in `direction`, with the tunnel wrap. Does not check walls."""
+        return np.array(self._next[_as_cell(position), direction])
+
+    def is_valid_position(self, position) -> bool:
+        return _as_cell(position) in self._open
+
+    def get_valid_directions(self, position):
+        cell = _as_cell(position)
+        return [d for d in Direction if self._next[cell, d] in self._open]
+
+    def is_tunnel(self, position) -> bool:
+        return _as_cell(position) in self._tunnel
+
+    # Tuple versions, for agents that search the maze and need to be fast.
+    @property
+    def pacman_cell(self) -> tuple[int, int]:
+        return self._pac
+
+    @property
+    def ghost_cells(self) -> list[tuple[int, int]]:
+        return list(self._ghost_pos)
+
+    def next_cell(self, cell, direction) -> tuple[int, int]:
+        return self._next[cell, direction]
+
+    def is_open(self, cell) -> bool:
+        return cell in self._open
+
+    # ------------------------------------------------------------------
+    # One step
+    # ------------------------------------------------------------------
+    def update(self, action=None):
+        """Advance the game by one Pac-Man move.
+
+        `action` is a Direction, its integer value, or None to keep going. Pac-Man turns
+        only if the new direction is open; otherwise he keeps his current direction.
+
+        Returns (points, game_over, info), where `points` is the score gained this step
+        and `info` lists what happened.
+        """
+        info = {"dots": 0, "pellets": 0, "ghosts_eaten": 0, "died": False}
         if self.game_over:
-            try:
-                big_font = pygame.font.SysFont("Consolas", 48, bold=True)
-            except Exception:
-                big_font = pygame.font.SysFont(None, 60, bold=True)
-            msg = "YOU WIN!" if self.win else "GAME OVER"
-            color = YELLOW if self.win else RED
-            surf = big_font.render(msg, True, color)
-            overlay = pygame.Surface((screen.get_width(), screen.get_height() - 40), pygame.SRCALPHA)
-            overlay.fill((0, 0, 0, 190))
-            screen.blit(overlay, (0, 0))
-            screen.blit(surf, surf.get_rect(center=(screen.get_width() // 2,
-                                                    (screen.get_height() - 40) // 2)))
+            return 0, True, self._finish_info(info)
 
-        pygame.display.flip()
+        score_before = self.score
+        self.steps += 1
+        self.steps_since_food += 1
+        self._pac_prev = self._pac
+        self._ghost_prev = list(self._ghost_pos)
+
+        if self.frightened_steps_remaining > 0:
+            self.frightened_steps_remaining -= 1
+            if self.frightened_steps_remaining == 0:
+                self._frightened = [False] * 4
+
+        # 1. Pac-Man moves and eats.
+        direction = _as_direction(action)
+        if direction is not None and self._next[self._pac, direction] in self._open:
+            self.pacman_direction = direction
+        nxt = self._next[self._pac, self.pacman_direction]
+        if nxt in self._open:
+            self._pac = nxt
+            self._eat(info)
+
+        if self._check_contacts(info):
+            return self._lose_life(score_before, info)
+        if self.remaining_dots == 0:
+            self.win = True
+            self.game_over = True
+            return self.score - score_before, True, self._finish_info(info)
+
+        # 2. Timers: scatter/chase (paused while frightened) and house release.
+        if self.frightened_steps_remaining == 0:
+            self._advance_mode_timer()
+        self._update_house()
+
+        # 3. Ghosts move, one cell at a time.
+        for i in range(4):
+            if self.ghost_states[i] == IN_HOUSE:
+                continue
+            self._speed_acc[i] += self._ghost_speed(i)
+            while self._speed_acc[i] >= 1.0:
+                self._speed_acc[i] -= 1.0
+                self._move_ghost(i)
+                if self._check_contacts(info):
+                    return self._lose_life(score_before, info)
+
+        return self.score - score_before, False, self._finish_info(info)
+
+    def _finish_info(self, info):
+        info.update(score=self.score, win=self.win, lives=self.lives,
+                    remaining_dots=self.remaining_dots)
+        return info
+
+    def _lose_life(self, score_before, info):
+        info["died"] = True
+        self.lives -= 1
+        if self.lives <= 0:
+            self.game_over = True
+        else:
+            self._place_actors()
+            self._shared_counter_active = True
+        return self.score - score_before, self.game_over, self._finish_info(info)
+
+    # ------------------------------------------------------------------
+    # Eating and contacts
+    # ------------------------------------------------------------------
+    def _eat(self, info):
+        cell = self.maze[self._pac]
+        if cell not in (DOT, POWER_PELLET):
+            return
+        self.maze[self._pac] = EMPTY
+        self.remaining_dots -= 1
+        self.steps_since_food = 0
+        self._release_timer = 0
+        if cell == DOT:
+            self.score += DOT_POINTS
+            info["dots"] += 1
+        else:
+            self.score += PELLET_POINTS
+            info["pellets"] += 1
+            self._frighten()
+        self._count_dot_for_house()
+
+    def _frighten(self):
+        self.frightened_steps_remaining = FRIGHTENED_STEPS
+        self._ghosts_eaten_in_chain = 0
+        for i, state in enumerate(self.ghost_states):
+            if state == EYES:
+                continue
+            self._frightened[i] = True
+            if state == ACTIVE:
+                self._reverse_pending[i] = True
+
+    def _check_contacts(self, info) -> bool:
+        """Resolve Pac-Man touching ghosts. Returns True if Pac-Man dies."""
+        for i, pos in enumerate(self._ghost_pos):
+            if pos != self._pac or self.ghost_states[i] == EYES:
+                continue
+            if not self._frightened[i]:
+                return True
+            self.score += GHOST_POINTS[min(self._ghosts_eaten_in_chain, len(GHOST_POINTS) - 1)]
+            self._ghosts_eaten_in_chain += 1
+            info["ghosts_eaten"] += 1
+            self.ghost_states[i] = EYES
+            self._frightened[i] = False
+            self._reverse_pending[i] = False
+        return False
+
+    # ------------------------------------------------------------------
+    # Scatter / chase
+    # ------------------------------------------------------------------
+    def _advance_mode_timer(self):
+        duration = MODE_SCHEDULE[self._mode_index][1]
+        if duration is None:
+            return
+        self._mode_timer += 1
+        if self._mode_timer >= duration:
+            self._mode_index += 1
+            self._mode_timer = 0
+            for i, state in enumerate(self.ghost_states):
+                if state == ACTIVE:
+                    self._reverse_pending[i] = True
+
+    # ------------------------------------------------------------------
+    # Ghost house
+    # ------------------------------------------------------------------
+    def _next_in_house(self):
+        for i in (1, 2, 3):
+            if self.ghost_states[i] == IN_HOUSE:
+                return i
+        return None
+
+    def _count_dot_for_house(self):
+        if self._shared_counter_active:
+            self._shared_counter += 1
+        else:
+            i = self._next_in_house()
+            if i is not None:
+                self._dot_counters[i] += 1
+
+    def _update_house(self):
+        self._release_timer += 1
+        i = self._next_in_house()
+        if i is None:
+            self._shared_counter_active = False
+            return
+        if self._shared_counter_active:
+            ready = self._shared_counter >= SHARED_DOT_LIMITS[i]
+            if self._shared_counter >= SHARED_DOT_LIMITS[3]:
+                self._shared_counter_active = False
+        else:
+            ready = self._dot_counters[i] >= PERSONAL_DOT_LIMITS[i]
+        if self._release_timer >= RELEASE_TIMEOUT_STEPS:
+            ready = True
+            self._release_timer = 0
+        if ready:
+            self.ghost_states[i] = LEAVING
+
+    # ------------------------------------------------------------------
+    # Ghost movement
+    # ------------------------------------------------------------------
+    def _ghost_speed(self, i) -> float:
+        if self.ghost_states[i] == EYES:
+            return EYES_SPEED
+        if self._ghost_pos[i] in self._tunnel:
+            return TUNNEL_SPEED
+        if self._frightened[i]:
+            return FRIGHTENED_SPEED
+        return GHOST_SPEED
+
+    def _move_ghost(self, i):
+        state = self.ghost_states[i]
+        pos = self._ghost_pos[i]
+        if state == IN_HOUSE:
+            return
+        if state == LEAVING:
+            if pos[1] != GHOST_DOOR[1]:
+                d = Direction.RIGHT if pos[1] < GHOST_DOOR[1] else Direction.LEFT
+            else:
+                d = Direction.UP
+            pos = self._next[pos, d]
+            self.ghosts_directions[i] = d
+            if pos == HOUSE_EXIT:
+                self.ghost_states[i] = ACTIVE
+                self.ghosts_directions[i] = Direction.LEFT
+                self._reverse_pending[i] = False
+            self._ghost_pos[i] = pos
+            return
+        if state == EYES:
+            here = self._eyes_dist[pos]
+            for d in PRIORITY:
+                n = self._next[pos, d]
+                if self._eyes_dist.get(n, here) < here:
+                    break
+            self.ghosts_directions[i] = d
+            self._ghost_pos[i] = n
+            if n == HOUSE_CENTER:
+                self.ghost_states[i] = LEAVING
+                self._speed_acc[i] = 0.0
+            return
+
+        d = self._choose_active_direction(i)
+        self.ghosts_directions[i] = d
+        self._ghost_pos[i] = self._next[pos, d]
+
+    def _choose_active_direction(self, i) -> Direction:
+        pos = self._ghost_pos[i]
+        current = self.ghosts_directions[i]
+        if self._reverse_pending[i]:
+            self._reverse_pending[i] = False
+            back = OPPOSITE[current]
+            if self._next[pos, back] in self._open:
+                return back
+
+        options = [d for d in PRIORITY
+                   if d != OPPOSITE[current] and self._next[pos, d] in self._open]
+        if not options:  # dead end
+            return OPPOSITE[current]
+        if len(options) == 1:
+            return options[0]
+        if self._frightened[i]:
+            return self.rng.choice(options)
+
+        tr, tc = self._ghost_target(i)
+        best, best_dist = options[0], None
+        for d in options:  # in PRIORITY order, so ties keep the first
+            nr, nc = self._next[pos, d]
+            dist = (nr - tr) ** 2 + (nc - tc) ** 2
+            if best_dist is None or dist < best_dist:
+                best, best_dist = d, dist
+        return best
+
+    def _ghost_target(self, i) -> tuple[int, int]:
+        if self.mode == SCATTER:
+            return self._scatter_corners[i]
+        pr, pc = self._pac
+        dr, dc = DELTAS[self.pacman_direction]
+        if i == 0:  # Blinky: Pac-Man himself.
+            return pr, pc
+        if i == 1:  # Pinky: four cells ahead of Pac-Man.
+            return pr + 4 * dr, pc + 4 * dc
+        if i == 2:  # Inky: Blinky's position mirrored through the cell two ahead of Pac-Man.
+            mr, mc = pr + 2 * dr, pc + 2 * dc
+            br, bc = self._ghost_pos[0]
+            return 2 * mr - br, 2 * mc - bc
+        # Clyde: chases from more than 8 cells away (straight line), else goes to his corner.
+        gr, gc = self._ghost_pos[3]
+        if (gr - pr) ** 2 + (gc - pc) ** 2 > 64:
+            return pr, pc
+        return self._scatter_corners[3]
+
+
+# ======================================================================
+# Drawing and the interactive front-end
+# ======================================================================
+
+CELL = 20
+HUD_HEIGHT = 40
+GHOST_COLORS = ((255, 0, 0), (255, 184, 222), (0, 255, 255), (255, 184, 82))
+FRIGHT_BLUE = (33, 33, 222)
+FRIGHT_WHITE = (222, 222, 255)
+WALL_BLUE = (25, 25, 166)
+DOOR_PINK = (255, 184, 222)
+
+
+def screen_size(state: GameState) -> tuple[int, int]:
+    return state.width * CELL, state.height * CELL + HUD_HEIGHT
+
+
+def draw(surface, state: GameState, frame: int = 0) -> None:
+    """Draw the game on a pygame surface. `frame` drives the blinking effects."""
+    import pygame
+
+    surface.fill((0, 0, 0))
+    half = CELL // 2
+    for r in range(state.height):
+        for c in range(state.width):
+            x, y = c * CELL, r * CELL
+            v = state.maze[r, c]
+            if (r, c) == GHOST_DOOR:
+                pygame.draw.rect(surface, DOOR_PINK, (x, y + half - 2, CELL, 4))
+            elif v == WALL:
+                pygame.draw.rect(surface, WALL_BLUE, (x, y, CELL, CELL))
+            elif v == DOT:
+                pygame.draw.circle(surface, (255, 184, 174), (x + half, y + half), 3)
+            elif v == POWER_PELLET and (frame // 8) % 2 == 0:
+                pygame.draw.circle(surface, (255, 184, 174), (x + half, y + half), 7)
+
+    radius = half - 2
+    pr, pc = state._pac
+    pygame.draw.circle(surface, (255, 255, 0), (pc * CELL + half, pr * CELL + half), radius)
+
+    flashing = 0 < state.frightened_steps_remaining <= seconds_to_steps(2)
+    for i, (gr, gc) in enumerate(state._ghost_pos):
+        cx, cy = gc * CELL + half, gr * CELL + half
+        if state.ghost_states[i] != EYES:
+            if state._frightened[i]:
+                color = FRIGHT_WHITE if flashing and (frame // 6) % 2 else FRIGHT_BLUE
+            else:
+                color = GHOST_COLORS[i]
+            pygame.draw.circle(surface, color, (cx, cy), radius)
+        for ex in (-4, 4):
+            pygame.draw.circle(surface, (255, 255, 255), (cx + ex, cy - 2), 3)
+            if state.ghost_states[i] == EYES or not state._frightened[i]:
+                dr, dc = DELTAS[state.ghosts_directions[i]]
+                pygame.draw.circle(surface, (33, 33, 222), (cx + ex + dc, cy - 2 + dr), 1)
+
+    font = pygame.font.SysFont("Menlo,Consolas,monospace", 18, bold=True)
+    y = state.height * CELL + 10
+    for k, text in enumerate((f"Score {state.score}", f"Lives {state.lives}",
+                              f"Dots {state.remaining_dots}")):
+        surface.blit(font.render(text, True, (230, 230, 230)), (10 + k * 125, y))
+
+    if state.game_over:
+        big = pygame.font.SysFont("Menlo,Consolas,monospace", 40, bold=True)
+        text = "YOU WIN!" if state.win else "GAME OVER"
+        color = (255, 255, 0) if state.win else (255, 0, 0)
+        overlay = pygame.Surface((surface.get_width(), state.height * CELL), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 170))
+        surface.blit(overlay, (0, 0))
+        img = big.render(text, True, color)
+        surface.blit(img, img.get_rect(center=(surface.get_width() // 2, state.height * CELL // 2)))
 
 
 class PacmanGame:
-    """Interactive front-end: keyboard play, AI play, evaluation."""
+    """Window for keyboard play (no agent) or for watching an agent play."""
 
-    def __init__(self, use_ai=True, ai_agent=None, start_level=1, maze=None):
+    FPS = 60
+
+    def __init__(self, use_ai=True, ai_agent=None, maze=None, seed=None):
+        import pygame
+
         pygame.init()
-        pygame.mixer.quit()
-        self.start_level = start_level
-        # Keep the maze around so we re-use it when building the next-episode state.
         self.maze = maze
-        self.state = GameState(level=self.start_level, training_mode=False, maze=maze)
-        self.cell_size = 20
-        self.screen_width = self.state.maze.shape[1] * self.cell_size
-        self.screen_height = self.state.maze.shape[0] * self.cell_size + 40
-        try:
-            self.screen = pygame.display.set_mode((self.screen_width, self.screen_height))
-            pygame.display.set_caption(f"Pacman AI - Level {self.state.level}")
-        except pygame.error as e:
-            print(f"Pygame display error: {e}. Rendering disabled.")
-            self.screen = None
-        self.use_ai = use_ai
+        self.seed = seed
+        self.state = GameState(maze=maze, seed=seed)
+        self.use_ai = use_ai and ai_agent is not None
         self.ai_agent = ai_agent
-        self.running = True
+        self.screen = pygame.display.set_mode(screen_size(self.state))
+        pygame.display.set_caption("Pac-Man")
         self.clock = pygame.time.Clock()
-        self.fps = 30
-        self.episode_count = 0
-        self.max_episodes_eval = -1
+        self.results = []
 
     def run_evaluation(self, num_episodes=10):
-        self.max_episodes_eval = num_episodes
-        self.episode_count = 0
-        self.state.level = self.start_level
-        self.state.reset()
-        if self.screen:
-            pygame.display.set_caption(
-                f"Pacman AI - Eval {self.episode_count + 1}/{self.max_episodes_eval}"
-            )
-        self.run()
+        return self.run(num_episodes)
 
-    def run(self):
-        while self.running:
-            action = None
+    def run(self, num_episodes=None):
+        """Play until the window closes, or for `num_episodes` games. Returns their results."""
+        import pygame
+
+        keys = {pygame.K_UP: Direction.UP, pygame.K_RIGHT: Direction.RIGHT,
+                pygame.K_DOWN: Direction.DOWN, pygame.K_LEFT: Direction.LEFT}
+        step_time = 1.0 / PACMAN_CELLS_PER_SECOND
+        wanted = None
+        elapsed = 0.0
+        frame = 0
+        paused = False
+        end_timer = 0.0
+        episode = 0
+        running = True
+        while running:
+            dt = self.clock.tick(self.FPS) / 1000.0
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
-                    self.running = False
+                    running = False
                 elif event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_ESCAPE:
-                        self.running = False
+                        running = False
                     elif event.key == pygame.K_p:
-                        self._pause_loop()
-                    elif not self.use_ai:
-                        if event.key == pygame.K_UP:
-                            self.state.pacman_direction = Direction.UP
-                        elif event.key == pygame.K_RIGHT:
-                            self.state.pacman_direction = Direction.RIGHT
-                        elif event.key == pygame.K_DOWN:
-                            self.state.pacman_direction = Direction.DOWN
-                        elif event.key == pygame.K_LEFT:
-                            self.state.pacman_direction = Direction.LEFT
-                        elif event.key == pygame.K_r:
-                            self.state.level = self.start_level
-                            self.state.reset()
-                            self.episode_count = 0
-            if not self.running:
-                break
-
-            if not self.state.game_over:
-                if self.use_ai and self.ai_agent is not None:
-                    state_map = self.state.get_state_for_ai()
-                    action = self.ai_agent.get_action(state_map, self.state)
-                self.state.update(action)
-
-            if self.screen:
-                self.state.render(self.screen)
-                self.clock.tick(self.fps)
+                        paused = not paused
+                    elif event.key == pygame.K_r and not self.use_ai:
+                        self.state.reset()
+                        wanted = None
+                    elif event.key in keys:
+                        wanted = keys[event.key]
+            if paused or not running:
+                continue
 
             if self.state.game_over:
-                if self.screen:
-                    pygame.time.delay(1500)
-                self.episode_count += 1
-                if self.max_episodes_eval != -1 and self.episode_count >= self.max_episodes_eval:
-                    self.running = False
-                else:
-                    next_level = self.state.level + 1 if self.state.win else self.state.level
-                    if self.max_episodes_eval != -1:
-                        # Evaluation stays at the same level so episodes are comparable.
-                        next_level = self.start_level
-                    self.state = GameState(level=next_level, training_mode=False, maze=self.maze)
-                    if self.screen:
-                        suffix = f"Ep {self.episode_count + 1}"
-                        if self.max_episodes_eval != -1:
-                            suffix += f"/{self.max_episodes_eval}"
-                        pygame.display.set_caption(f"Pacman AI - Lvl {self.state.level} - {suffix}")
-        pygame.quit()
+                end_timer += dt
+                if end_timer >= 1.5:
+                    end_timer = 0.0
+                    self.results.append({"win": self.state.win, "score": self.state.score,
+                                         "steps": self.state.steps})
+                    episode += 1
+                    print(f"Game {episode}: {'won' if self.state.win else 'lost'}, "
+                          f"score {self.state.score}, {self.state.steps} steps")
+                    if num_episodes is not None and episode >= num_episodes:
+                        break
+                    self.state.reset(None if self.seed is None else self.seed + episode)
+                    wanted = None
+                    elapsed = 0.0
+            else:
+                elapsed += dt
+                while elapsed >= step_time and not self.state.game_over:
+                    elapsed -= step_time
+                    action = wanted
+                    if self.use_ai:
+                        action = self.ai_agent.get_action(None, self.state)
+                    self.state.update(action)
 
-    def _pause_loop(self):
-        print("Paused. Press P to resume.")
-        paused = True
-        while paused and self.running:
-            for ev in pygame.event.get():
-                if ev.type == pygame.QUIT:
-                    self.running = False
-                    paused = False
-                elif ev.type == pygame.KEYDOWN:
-                    if ev.key == pygame.K_ESCAPE:
-                        self.running = False
-                        paused = False
-                    elif ev.key == pygame.K_p:
-                        paused = False
-                        print("Resumed.")
-            if self.screen:
-                self.clock.tick(15)
+            frame += 1
+            draw(self.screen, self.state, frame)
+            pygame.display.flip()
+        pygame.quit()
+        return self.results

@@ -9,8 +9,11 @@ Cell encoding (same as in game.py):
 A maze passed to GameState must satisfy:
     - shape (22, 19),
     - the Pac-Man spawn cell (16, 9) walkable,
-    - the ghost spawn cells (9, 9), (10, 8), (10, 9), (10, 10) walkable,
+    - the ghost house: door (9, 9), inside cells (10, 8), (10, 9), (10, 10), and the
+      corridor cell (8, 9) above the door, where Blinky starts, all walkable,
     - the tunnel endpoints (10, 0) and (10, 18) walkable.
+
+GameState turns the door into a wall for Pac-Man; only the ghosts go through it.
 """
 
 import numpy as np
@@ -61,7 +64,8 @@ def validate_map(maze, *, verbose=True):
 
     required = {
         "pac-man": (16, 9),
-        "blinky": (9, 9),
+        "blinky": (8, 9),
+        "house door": (9, 9),
         "pinky": (10, 9),
         "inky": (10, 8),
         "clyde": (10, 10),
@@ -72,7 +76,8 @@ def validate_map(maze, *, verbose=True):
         if maze[r, c] == 0:
             raise ValueError(f"{name} spawn cell ({r},{c}) lands on a wall")
 
-    # BFS from Pac-Man with the tunnel wrap; every dot / pellet must be reachable.
+    # BFS from Pac-Man with the tunnel wrap and the door closed; every dot / pellet
+    # must be reachable.
     from collections import deque
     h, w = maze.shape
     queue = deque([(16, 9)])
@@ -84,7 +89,7 @@ def validate_map(maze, *, verbose=True):
             nc = (c + dc) % w
             if not (0 <= nr < h):
                 continue
-            if maze[nr, nc] == 0 or (nr, nc) in seen:
+            if maze[nr, nc] == 0 or (nr, nc) == (9, 9) or (nr, nc) in seen:
                 continue
             seen.add((nr, nc))
             queue.append((nr, nc))

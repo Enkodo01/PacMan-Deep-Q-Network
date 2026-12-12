@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 
-from game import DOT, POWER_PELLET, WALL, Direction
+from game import DOT, EYES, IN_HOUSE, POWER_PELLET, WALL, Direction
 
 MAZE_HEIGHT = 22
 MAZE_WIDTH = 19
@@ -364,6 +364,8 @@ class RuleBasedAgent:
         threat = None  # (distance, position)
         prey = None
         for i, gpos in enumerate(gs.ghosts_pos):
+            if gs.ghost_states[i] in (IN_HOUSE, EYES):
+                continue  # harmless: shut in the house, or eyes going back to it
             d = abs(int(gpos[0]) - int(pac[0])) + abs(int(gpos[1]) - int(pac[1]))
             if gs.ghosts_frightened[i]:
                 if prey is None or d < prey[0]:
