@@ -178,3 +178,4 @@ models/*
 !models/dqn_agent_best.pth
 !models/qlearning_agent_final.pkl
 !models/dqn.pt
+!models/dqn_multimaze.pt

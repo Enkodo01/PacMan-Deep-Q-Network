@@ -5,7 +5,9 @@ randomness of the game (the moves of frightened ghosts), so all agents face the 
 games and a run can be repeated exactly.
 
 With --maps N, the agents play instead on N random mazes from map.generate_maze (maze
-seeds 1000, 1001, ...), none of which the DQN saw in training, --games games on each.
+seeds 1000, 1001, ...), --games games on each. Neither DQN saw them in training: one was
+trained on the default maze only, the other on it and 500 generated mazes (maze seeds 0
+to 499, see train_dqn.py --train-maps).
 
     python benchmark.py --games 50
     python benchmark.py --maps 20 --games 10
@@ -28,7 +30,8 @@ from planner import PlannerAgent
 MAZE_SEED = 1000
 
 AGENTS = {
-    "DQN": (DQNAgent, "models/dqn.pt"),
+    "DQN (default maze)": (DQNAgent, "models/dqn.pt"),
+    "DQN (501 mazes)": (DQNAgent, "models/dqn_multimaze.pt"),
     "Planner (reference, radius 2)": (PlannerAgent, None),
     "Rule-based": (RuleBasedAgent, None),
     "Tabular Q-learning": (QLearningAgent, "models/qlearning_agent_final.pkl"),
@@ -93,8 +96,8 @@ def main() -> None:
         print(
             f"| {name} | {wins}/{total} | {np.mean([g['score'] for g in games]):.0f} "
             f"| {100 * np.mean([g['dots'] for g in games]):.0f}% "
-            f"| {np.mean([g['steps'] for g in games]):.0f} |"
-            + (f" ({timeouts} games stopped at the step limit)" if timeouts else "")
+            f"| {np.mean([g['steps'] for g in games]):.0f}"
+            + (f" ({timeouts} stopped at the step limit)" if timeouts else "") + " |"
         )
 
 

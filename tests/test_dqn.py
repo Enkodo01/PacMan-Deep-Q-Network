@@ -241,3 +241,22 @@ def test_agent_plays():
     agent = dqn.DQNAgent(device=torch.device("cpu"))
     g = GameState(seed=0)
     assert agent.get_action(None, g) in [d.value for d in Direction]
+
+
+def test_maze_pools_are_disjoint():
+    train = train_dqn.training_mazes(5)
+    val = train_dqn.validation_mazes(3)
+    assert train[0] is None and len(train) == 6 and len(val) == 3
+    keys = {m.tobytes() for m in train[1:]}
+    assert not keys & {m.tobytes() for m in val}
+    assert train_dqn.validation_mazes(0) == [None]
+
+
+def test_multi_maze_run(tmp_path):
+    out = tmp_path / "run"
+    train_dqn.main(["--train-maps", "3", "--val-maps", "2", "--demo-games", "4",
+                    "--pretrain-updates", "5", "--steps", "64", "--envs", "4",
+                    "--eval-every", "64", "--eval-games", "2", "--batch", "8",
+                    "--buffer", "5000", "--device", "cpu", "--out", str(out)])
+    rows = (out / "log.csv").read_text().strip().splitlines()
+    assert len(rows) == 3  # header, after pretraining, after 64 steps

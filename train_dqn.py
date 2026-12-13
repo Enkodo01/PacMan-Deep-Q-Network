@@ -10,7 +10,11 @@ With --demo-games N, the run follows DQfD (Hester et al., 2018): N games of the 
 planner are recorded as demonstrations, with the same rewards as the agent's games, and
 kept in the replay memory for good. The network is first trained on them alone, then
 learns from its own games as usual. On demonstrations, a large-margin loss pushes the
-value of the planner's action above the others by `--margin`. A second run can start from
+value of the planner's action above the others by `--margin`. With --train-maps N, every game,
+demonstrations included, is played on a maze drawn from the default one and N mazes
+from map.generate_maze (maze seeds 0 to N-1), and with --val-maps M the evaluations
+play on M other generated mazes (maze seeds 2000, 2001, ...). The benchmark tests on
+maze seeds 1000 and up, which training never sees. A second run can start from
 a checkpoint with --init and let that loss fade with --margin-decay-steps, so the agent
 can drift away from the planner where it pays, for instance to chase frightened ghosts.
 
@@ -37,11 +41,13 @@ from dqn import (NUM_ACTIONS, REWARD_DEATH, SHAPING_SCALE, STEPS_WITHOUT_FOOD, Q
                  ReplayMemory, default_device, encode, greedy_actions, potential, reward,
                  unpack, valid_action_values)
 from game import GameState
+from map import generate_maze
 from planner import PlannerAgent
 
 EVAL_SEED = 10_000        # evaluation games use seeds 10000, 10001, ...
 DEMO_SEED = 20_000        # demonstration games use seeds 20000, 20001, ...
 TRAIN_SEED = 1_000_000    # training games use seeds from here on
+VAL_MAZE_SEED = 2000      # validation mazes; training mazes use maze seeds 0 to N-1
 MAX_GAME_STEPS = 5000
 WIN_TARGET = 0.8          # best.pt: highest score among evaluations winning this often
 
@@ -84,6 +90,10 @@ def parse_args(argv=None):
                     help="checkpoint to start from instead of a new network")
     ap.add_argument("--demo-bonus", type=float, default=1.0,
                     help="priority bonus of demonstrations")
+    ap.add_argument("--train-maps", type=int, default=0,
+                    help="generated mazes added to the default one for training")
+    ap.add_argument("--val-maps", type=int, default=0,
+                    help="evaluate on this many generated mazes instead of the default one")
     ap.add_argument("--eval-every", type=int, default=100_000)
     ap.add_argument("--eval-games", type=int, default=30)
     ap.add_argument("--seed", type=int, default=0)
@@ -92,9 +102,20 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
-def evaluate(model, device, games: int, max_steps: int = MAX_GAME_STEPS) -> dict:
-    """Greedy play of `games` fixed games, all advanced together."""
-    envs = [GameState(seed=EVAL_SEED + k) for k in range(games)]
+def training_mazes(n: int) -> list:
+    """The default maze (None) and n generated ones."""
+    return [None] + [generate_maze(seed) for seed in range(n)]
+
+
+def validation_mazes(n: int) -> list:
+    return [generate_maze(VAL_MAZE_SEED + m) for m in range(n)] if n else [None]
+
+
+def evaluate(model, device, games: int, max_steps: int = MAX_GAME_STEPS,
+             mazes=(None,)) -> dict:
+    """Greedy play of `games` fixed games, all advanced together; game k is played on
+    mazes[k % len(mazes)]."""
+    envs = [GameState(maze=mazes[k % len(mazes)], seed=EVAL_SEED + k) for k in range(games)]
     running = list(range(games))
     while running:
         encoded = [encode(envs[i]) for i in running]
@@ -170,12 +191,13 @@ def play_step(env, action, current, phi, writer, args):
     return nxt, potential(env, args.shaping), done or starved or cut
 
 
-def collect_demos(memory: ReplayMemory, args) -> int:
-    """Record planner games as demonstrations and freeze them. Returns the games won."""
+def collect_demos(memory: ReplayMemory, args, mazes=(None,)) -> int:
+    """Record planner games as demonstrations and freeze them; game k is played on
+    mazes[k % len(mazes)]. Returns the games won."""
     planner = PlannerAgent()
     wins = 0
     for k in range(args.demo_games):
-        env = GameState(seed=DEMO_SEED + k)
+        env = GameState(maze=mazes[k % len(mazes)], seed=DEMO_SEED + k)
         writer = NStepWriter(memory, args.n_step, args.gamma, demo=True)
         current, phi, over = encode(env), potential(env, args.shaping), False
         while not over:
@@ -246,6 +268,12 @@ def main(argv=None):
     memory = ReplayMemory(args.buffer, alpha=args.alpha, demo_bonus=args.demo_bonus,
                           seed=args.seed)
 
+    train_mazes = training_mazes(args.train_maps)
+    val_mazes = validation_mazes(args.val_maps)
+    if args.train_maps or args.val_maps:
+        print(f"mazes: {len(train_mazes)} for training, {len(val_mazes)} for evaluation",
+              flush=True)
+
     log_path = os.path.join(args.out, "log.csv")
     with open(log_path, "w", newline="") as f:
         csv.writer(f).writerow(LOG_FIELDS)
@@ -258,7 +286,7 @@ def main(argv=None):
     def report(epsilon, beta, speed):
         nonlocal best_key
         model.eval()
-        ev = evaluate(model, device, args.eval_games)
+        ev = evaluate(model, device, args.eval_games, mazes=val_mazes)
         model.train()
         games = list(recent_games)
         row = {
@@ -286,7 +314,7 @@ def main(argv=None):
                        os.path.join(args.out, "best.pt"))
 
     if args.demo_games:
-        wins = collect_demos(memory, args)
+        wins = collect_demos(memory, args, train_mazes)
         print(f"demonstrations: {memory.n_demos} transitions from {args.demo_games} planner "
               f"games ({wins} won), {(time.time() - start) / 60:.1f} min", flush=True)
         for _ in range(args.pretrain_updates):
@@ -301,10 +329,14 @@ def main(argv=None):
         report(args.eps_start, args.beta_start, 0.0)
 
     next_seed = TRAIN_SEED + args.seed * 10_000_000
-    envs = []
-    for _ in range(args.envs):
-        envs.append(GameState(seed=next_seed))
+
+    def new_game():
+        nonlocal next_seed
+        maze = train_mazes[rng.integers(len(train_mazes))] if args.train_maps else None
         next_seed += 1
+        return GameState(maze=maze, seed=next_seed - 1)
+
+    envs = [new_game() for _ in range(args.envs)]
     writers = [NStepWriter(memory, args.n_step, args.gamma) for _ in envs]
     current = [encode(e) for e in envs]
     phis = [potential(e, args.shaping) for e in envs]
@@ -319,7 +351,8 @@ def main(argv=None):
         greedy = greedy_actions(model, device, np.stack([c[0] for c in current]),
                                 np.stack([c[1] for c in current]))
         explore = rng.random(args.envs) < epsilon
-        for i, env in enumerate(envs):
+        for i in range(args.envs):
+            env = envs[i]
             if explore[i]:
                 valid = valid_action_values(env) or list(range(NUM_ACTIONS))
                 action = int(valid[rng.integers(len(valid))])
@@ -330,8 +363,7 @@ def main(argv=None):
             if over:
                 recent_games.append((env.win, env.score, 1 - env.remaining_dots / env.total_dots))
                 games_played += 1
-                env.reset(next_seed)
-                next_seed += 1
+                envs[i] = env = new_game()
                 current[i], phis[i] = encode(env), potential(env, args.shaping)
         env_steps += args.envs
         window_steps += args.envs
