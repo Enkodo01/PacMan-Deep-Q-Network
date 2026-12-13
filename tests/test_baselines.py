@@ -60,3 +60,12 @@ def test_main_builds_every_agent():
     for name in main.AGENTS:
         agent = main.make_agent(name)
         assert agent.get_action(None, GameState(seed=0)) in range(4)
+
+
+def test_select_checkpoint_picks_the_better_model(tmp_path):
+    import select_checkpoint
+    empty = QLearningAgent()
+    empty.q_table["unused"][0] = 0.0
+    empty.save(tmp_path / "empty.pkl")
+    chosen = select_checkpoint.main(["--games", "2", "models/qlearning.pkl", str(tmp_path / "empty.pkl")])
+    assert chosen == "models/qlearning.pkl"

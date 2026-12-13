@@ -1,3 +1,5 @@
 numpy>=1.21
 pygame>=2.1
 torch>=1.13
+pillow>=9.0
+pytest>=7.0
