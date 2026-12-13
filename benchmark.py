@@ -10,7 +10,7 @@ trained on the default maze only, the other on it and 500 generated mazes (maze 
 to 499, see train_dqn.py --train-maps).
 
     python benchmark.py --games 50
-    python benchmark.py --maps 20 --games 10
+    python benchmark.py --maps 20 --games 10 --max-steps 3000
 """
 
 import argparse
