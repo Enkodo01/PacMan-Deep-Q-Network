@@ -352,12 +352,21 @@ class GameState:
     def is_open(self, cell) -> bool:
         return cell in self._open
 
-    def nearest_food_distance(self) -> int:
-        """Maze distance from Pac-Man to the closest dot or power pellet (0 if none is left)."""
+    def distance(self, a, b) -> int:
+        """Maze distance for Pac-Man between two open cells (UNREACHABLE otherwise, for
+        instance from the house door)."""
+        i, j = self._cell_index[a], self._cell_index[b]
+        if i < 0 or j < 0:
+            return UNREACHABLE
+        return int(self._distances[i, j])
+
+    def nearest_food_distance(self, cell=None) -> int:
+        """Maze distance from `cell` (default: Pac-Man) to the closest dot or power pellet
+        (0 if none is left)."""
         food = self._cell_index[(self.maze == DOT) | (self.maze == POWER_PELLET)]
         if food.size == 0:
             return 0
-        return int(self._distances[self._cell_index[self._pac], food].min())
+        return int(self._distances[self._cell_index[cell or self._pac], food].min())
 
     # ------------------------------------------------------------------
     # One step

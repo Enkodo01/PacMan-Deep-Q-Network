@@ -34,7 +34,7 @@ AGENTS = {
     "DQN (501 mazes)": (DQNAgent, "models/dqn_multimaze.pt"),
     "Planner (reference, radius 2)": (PlannerAgent, None),
     "Rule-based": (RuleBasedAgent, None),
-    "Tabular Q-learning": (QLearningAgent, "models/qlearning_agent_final.pkl"),
+    "Tabular Q-learning": (QLearningAgent, "models/qlearning.pkl"),
 }
 
 

@@ -175,7 +175,6 @@ cython_debug/
 
 # Trained models - only ship the demo-ready checkpoints
 models/*
-!models/dqn_agent_best.pth
-!models/qlearning_agent_final.pkl
 !models/dqn.pt
 !models/dqn_multimaze.pt
+!models/qlearning.pkl

@@ -6,4 +6,4 @@
 | DQN (501 mazes) | 155/200 | 2838 | 99% | 324 |
 | Planner (reference, radius 2) | 200/200 | 2656 | 100% | 284 |
 | Rule-based | 24/200 | 3400 | 91% | 447 |
-| Tabular Q-learning | 0/200 | 622 | 31% | 243 |
+| Tabular Q-learning | 134/200 | 2678 | 98% | 416 |
