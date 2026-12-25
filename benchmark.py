@@ -9,8 +9,11 @@ seeds 1000, 1001, ...), --games games on each. Neither DQN saw them in training:
 trained on the default maze only, the other on it and 500 generated mazes (maze seeds 0
 to 499, see train_dqn.py --train-maps).
 
+With --map FILE, they play on that maze file instead, such as the hand-made maps/test1.npy.
+
     python benchmark.py --games 50
     python benchmark.py --maps 20 --games 10 --max-steps 3000
+    python benchmark.py --map maps/test1.npy --games 50 --max-steps 3000
 """
 
 import argparse
@@ -71,9 +74,14 @@ def main() -> None:
                     help="steps (Pac-Man moves) before a game is stopped")
     ap.add_argument("--maps", type=int, default=0,
                     help="play on this many generated mazes instead of the default one")
+    ap.add_argument("--map", default=None,
+                    help="play on this maze file (.npy) instead of the default one")
     args = ap.parse_args()
 
-    if args.maps:
+    if args.map:
+        mazes = [np.load(args.map)]
+        print(f"{args.map}, {args.games} games per agent, at most {args.max_steps} steps each\n")
+    elif args.maps:
         mazes = [generate_maze(MAZE_SEED + m) for m in range(args.maps)]
         print(f"{args.maps} generated mazes, {args.games} games on each, "
               f"at most {args.max_steps} steps per game\n")
